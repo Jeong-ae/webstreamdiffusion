@@ -1,9 +1,3 @@
-from fastapi import FastAPI, WebSocket, HTTPException, WebSocketDisconnect
-from fastapi.responses import StreamingResponse, JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi import Request
-
 import markdown2
 
 import logging
@@ -15,162 +9,119 @@ import os
 import time
 import mimetypes
 import torch
+from flask import Flask, request, redirect, url_for, render_template, Response, stream_with_context
 
 from config import config, Args
 from util import pil_to_frame, bytes_to_pil
 from connection_manager import ConnectionManager, ServerFullException
 from img2img import Pipeline
+import cv2
+import torch
+from PIL import Image
+import numpy as np
+from img2img import Pipeline
+from torchvision import transforms
+from werkzeug.utils import secure_filename
 
-# fix mime error on windows
-mimetypes.add_type("application/javascript", ".js")
+app = Flask(__name__)
+app.config['UPLOAD_FOLDER'] = '/user/uploads/'  # 업로드된 파일을 저장할 폴더
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 
-THROTTLE = 1.0 / 120
-# logging.basicConfig(level=logging.DEBUG)
+ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mpeg'}
+
+def allowed_file(filename):
+    return '.' in filename and \
+           filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def sort_key_func(file_name):
+    # 파일 이름에서 숫자를 추출하여 정수로 변환
+    # 예시 파일 이름: 'frame_10.png'
+    parts = file_name.split('_')  # ['frame', '10.png']
+    number_part = parts[1].split('.')[0]  # '10'
+    return int(number_part)
 
 
-class App:
-    def __init__(self, config: Args, pipeline):
-        self.args = config
+class VideoProcessor:
+    def __init__(self, config, pipeline):
         self.pipeline = pipeline
-        self.app = FastAPI()
-        self.conn_manager = ConnectionManager()
-        self.init_app()
+        self.config = config
+        
 
-    def init_app(self):
-        self.app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+    def process_video(self, video_path):
+        """Process a video file frame by frame."""
+        cap = cv2.VideoCapture(video_path)
 
-        @self.app.websocket("/api/ws/{user_id}")
-        async def websocket_endpoint(user_id: uuid.UUID, websocket: WebSocket):
-            try:
-                await self.conn_manager.connect(
-                    user_id, websocket, self.args.max_queue_size
-                )
-                await handle_websocket_data(user_id)
-            except ServerFullException as e:
-                logging.error(f"Server Full: {e}")
-            finally:
-                await self.conn_manager.disconnect(user_id)
-                logging.info(f"User disconnected: {user_id}")
+        if not cap.isOpened():
+            print("Can't open the WebCam")
+            exit()
 
-        async def handle_websocket_data(user_id: uuid.UUID):
-            if not self.conn_manager.check_user(user_id):
-                return HTTPException(status_code=404, detail="User not found")
-            last_time = time.time()
-            try:
-                while True:
-                    if (
-                        self.args.timeout > 0
-                        and time.time() - last_time > self.args.timeout
-                    ):
-                        await self.conn_manager.send_json(
-                            user_id,
-                            {
-                                "status": "timeout",
-                                "message": "Your session has ended",
-                            },
-                        )
-                        await self.conn_manager.disconnect(user_id)
-                        return
-                    data = await self.conn_manager.receive_json(user_id)
-                    if data["status"] == "next_frame":
-                        info = pipeline.Info()
-                        params = await self.conn_manager.receive_json(user_id)
-                        params = pipeline.InputParams(**params)
-                        params = SimpleNamespace(**params.dict())
-                        if info.input_mode == "image":
-                            image_data = await self.conn_manager.receive_bytes(user_id)
-                            if len(image_data) == 0:
-                                await self.conn_manager.send_json(
-                                    user_id, {"status": "send_frame"}
-                                )
-                                continue
-                            params.image = bytes_to_pil(image_data)
-                        await self.conn_manager.update_data(user_id, params)
+        transform = transforms.Compose([
+            transforms.ToTensor(),  # Converts to [0, 1] range
+        ])
 
-            except Exception as e:
-                logging.error(f"Websocket Error: {e}, {user_id} ")
-                await self.conn_manager.disconnect(user_id)
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        @self.app.get("/api/queue")
-        async def get_queue_size():
-            queue_size = self.conn_manager.get_user_count()
-            return JSONResponse({"queue_size": queue_size})
+            # Convert BGR to RGB
+            image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pil_image = Image.fromarray(image)
+            tensor_image = transform(pil_image)
+            normalized_tensor = (tensor_image + 1) / 2 
+            params = self.pipeline.InputParams()
+            params = SimpleNamespace(**params.dict())
+            params.image = normalized_tensor
 
-        @self.app.get("/api/stream/{user_id}")
-        async def stream(user_id: uuid.UUID, request: Request):
-            try:
+            # Process the image frame
+            processed_image = self.pipeline.predict(params) # Assuming predict returns a PIL Image
+            
+            w,h = processed_image.size
+            resized_frame = cv2.resize(frame, (w, h))
 
-                async def generate():
-                    while True:
-                        last_time = time.time()
-                        await self.conn_manager.send_json(
-                            user_id, {"status": "send_frame"}
-                        )
-                        params = await self.conn_manager.get_latest_data(user_id)
-                        if params is None:
-                            continue
-                        image = pipeline.predict(params)
-                        if image is None:
-                            continue
-                        frame = pil_to_frame(image)
-                        yield frame
-                        if self.args.debug:
-                            print(f"Time taken: {time.time() - last_time}")
+            combined_image = cv2.hconcat([resized_frame, np.array(processed_image)])
+            _, buffer = cv2.imencode('.jpg', np.array(combined_image))
+            frame = buffer.tobytes()
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
-                return StreamingResponse(
-                    generate(),
-                    media_type="multipart/x-mixed-replace;boundary=frame",
-                    headers={"Cache-Control": "no-cache"},
-                )
-            except Exception as e:
-                logging.error(f"Streaming Error: {e}, {user_id} ")
-                return HTTPException(status_code=404, detail="User not found")
+        cap.release()
 
-        # route to setup frontend
-        @self.app.get("/api/settings")
-        async def settings():
-            info_schema = pipeline.Info.schema()
-            info = pipeline.Info()
-            if info.page_content:
-                page_content = markdown2.markdown(info.page_content)
+@app.route('/', methods=['GET'])
+def index():
 
-            input_params = pipeline.InputParams.schema()
-            return JSONResponse(
-                {
-                    "info": info_schema,
-                    "input_params": input_params,
-                    "max_queue_size": self.args.max_queue_size,
-                    "page_content": page_content if info.page_content else "",
-                }
-            )
+    return render_template('index.html')
 
-        if not os.path.exists("public"):
-            os.makedirs("public")
+@app.route('/upload', methods=['POST'])
+def upload_file():
+    file = request.files['file']
+    if file and allowed_file(file.filename):
+        filename = secure_filename(file.filename)
+        file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        file.save(file_path)
+        return redirect(url_for('process_video', filename=filename))
+    return redirect(url_for('index'))
 
-        self.app.mount(
-            "/", StaticFiles(directory="./frontend/public", html=True), name="public"
-        )
+@app.route('/video/<filename>')
+def process_video(filename):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch_dtype = torch.float16
+    pipeline = Pipeline(config, device, torch_dtype)
+    video_processor = VideoProcessor(config, pipeline)
+    video_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    return Response(video_processor.process_video(video_path),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+                    
 
+@app.route('/stream_webcam')
+def stream_webcam():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch_dtype = torch.float16
+    pipeline = Pipeline(config, device, torch_dtype)
+    video_processor = VideoProcessor(config, pipeline)
+    # video_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    return Response(video_processor.process_video(0),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-torch_dtype = torch.float16
-pipeline = Pipeline(config, device, torch_dtype)
-app = App(config, pipeline).app
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(
-        "main:app",
-        host=config.host,
-        port=config.port,
-        reload=config.reload,
-        ssl_certfile=config.ssl_certfile,
-        ssl_keyfile=config.ssl_keyfile,
-    )
+if __name__ == '__main__':
+    app.run(debug=True, threaded=True, host='0.0.0.0', port=8000)

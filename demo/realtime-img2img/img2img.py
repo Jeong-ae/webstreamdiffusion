@@ -17,11 +17,12 @@ from config import Args
 from pydantic import BaseModel, Field
 from PIL import Image
 import math
+import time
 
 base_model = "stabilityai/sd-turbo"
 taesd_model = "madebyollin/taesd"
 
-default_prompt = "Portrait of The Joker halloween costume, face painting, with , glare pose, detailed, intricate, full of colour, cinematic lighting, trending on artstation, 8k, hyperrealistic, focused, extreme details, unreal engine 5 cinematic, masterpiece"
+default_prompt = "photo of elon musk"
 default_negative_prompt = "black and white, blurry, low resolution, pixelated,  pixel art, low quality, low fidelity"
 
 page_content = """<h1 class="text-3xl font-bold">StreamDiffusion</h1>
@@ -56,12 +57,12 @@ class Pipeline:
             field="textarea",
             id="prompt",
         )
-        # negative_prompt: str = Field(
-        #     default_negative_prompt,
-        #     title="Negative Prompt",
-        #     field="textarea",
-        #     id="negative_prompt",
-        # )
+        negative_prompt: str = Field(
+            default_negative_prompt,
+            title="Negative Prompt",
+            field="textarea",
+            id="negative_prompt",
+        )
         width: int = Field(
             512, min=2, max=15, title="Width", disabled=True, hide=True, id="width"
         )
@@ -103,7 +104,12 @@ class Pipeline:
         )
 
     def predict(self, params: "Pipeline.InputParams") -> Image.Image:
+        first_start = time.time()
         image_tensor = self.stream.preprocess_image(params.image)
-        output_image = self.stream(image=image_tensor, prompt=params.prompt)
+        first_time = time.time() - first_start
 
-        return output_image
+        second_start = time.time()
+        output_image = self.stream(image=image_tensor, prompt=params.prompt)
+        second_time = time.time() - second_start
+
+        return output_image, first_time, second_time

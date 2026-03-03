@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Video Processing</title>
+</head>
+<body>
+    <h1>Upload a Video File</h1>
+    <form method="post" action="/upload" enctype="multipart/form-data">
+        <input type="file" name="file" accept="video/*">
+        <input type="submit" value="Upload">
+    </form>
+    <hr>
+    <h1>Or Stream from Webcam</h1>
+    <button onclick="window.location.href='/stream_webcam'">Start Webcam Stream</button>
+</body>
+</html>
